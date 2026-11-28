@@ -260,10 +260,33 @@ with st.sidebar:
                 <span>⚙️</span> 조회 설정
             </div>
             <div style='font-size: 0.82rem; color: #94a3b8; margin-top: 4px; line-height: 1.4;'>
-                시장, 지표 및 조회 기간을 설정합니다.
+                서버 캐시 DB 및 KIS 공용 토큰 기반 증시 자금/수급 밸런스 분석 조건을 설정합니다.
             </div>
         </div>
-        <hr style='border: 0; height: 1px; background-color: #334155; margin: 10px 0 16px 0;'>
+        """,
+        unsafe_allow_html=True
+    )
+
+    # 중앙 SQLite DB 및 KIS 공용 토큰 연동 상태 뱃지
+    db_status = data_loader.get_db_status()
+    kis_status = data_loader.get_kis_token_status()
+    
+    db_badge_color = "#10b981" if db_status['connected'] else "#64748b"
+    db_badge_text = "🟢 서버 캐시 DB 연동" if db_status['connected'] else "⚪ 로컬 캐시 모드"
+    db_date_str = f" | {db_status['date']}" if db_status['connected'] and db_status['date'] else ""
+    
+    kis_badge_html = "<div style='font-size: 0.76rem; color: #38bdf8; margin-top: 2px;'>🔑 KIS 공용 토큰 연동 활성</div>" if kis_status['available'] else ""
+
+    st.markdown(
+        f"""
+        <div style='background-color: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 8px 10px; margin-bottom: 14px;'>
+            <div style='font-size: 0.78rem; font-weight: 600; color: {db_badge_color}; display: flex; align-items: center; justify-content: space-between;'>
+                <span>{db_badge_text}</span>
+                <span style='color: #94a3b8; font-size: 0.72rem;'>{db_date_str}</span>
+            </div>
+            {kis_badge_html}
+        </div>
+        <hr style='border: 0; height: 1px; background-color: #334155; margin: 0 0 16px 0;'>
         """,
         unsafe_allow_html=True
     )
@@ -423,7 +446,7 @@ with st.sidebar:
 # 4. 데이터 로딩 (캐시 바인딩 및 가이드 04, 05 준수)
 # ==============================================================================
 force_refresh = st.session_state.pop("force_refresh", False)
-DATASET_SCHEMA_VERSION = "20261118_v11_fix_zero_fundamentals"
+DATASET_SCHEMA_VERSION = "20261128_v12_sqlite_kis_token"
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def load_cached_dataset(market_choice: str, target_date_key: str, schema_ver: str = DATASET_SCHEMA_VERSION, force_refresh: bool = False) -> pd.DataFrame:

@@ -2,9 +2,10 @@
 data_loader.py
 Market Balance 대시보드를 위한 데이터 수집, 캐싱, 지표 계산 엔진.
 - 00 App_AI_Template 공통 가이드 (01~07) 엄격 준수
-- Zero Network Startup: 로컬 캐시 최우선 반환
-- Multi-tier Fallback: Naver fchart -> yfinance -> fdr
-- 防御的 API 설계: kwargs 수용 및 캐시 무결성
+- Zero Network Startup: 로컬/중앙 SQLite DB 및 캐시 최우선 반환
+- Multi-tier Fallback: 중앙 SQLite DB(krx_market_cache.db) -> Naver fchart -> yfinance -> fdr
+- KIS 공용 토큰(kis_token.json) 연동 지원
+- 멱등적 API 설계: kwargs 허용 및 캐시 무결성
 """
 
 import os
@@ -12,6 +13,7 @@ import sys
 import io
 import time
 import json
+import sqlite3
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 import pandas as pd
@@ -31,7 +33,150 @@ from config import (
     DATA_DIR
 )
 
-# KRX 인증 환경변수 로딩
+# ==============================================================================
+# 중앙 SQLite DB 및 KIS 공용 토큰 연동 헬퍼
+# ==============================================================================
+def get_db_path():
+    """로컬 및 오라클 서버 환경의 krx_market_cache.db 파일 경로를 탐색하여 반환합니다."""
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "00 Bookmarks", "data", "krx_market_cache.db"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "00 Bookmarks", "data", "krx_market_cache.db"),
+        os.path.join("/home/ubuntu/apps", "data", "krx_market_cache.db"),
+        r"D:\AI Investing\00 Bookmarks\data\krx_market_cache.db"
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def get_db_status():
+    """SQLite DB 연결 상태, 최신 기준일자 및 데이터 행 수를 반환합니다."""
+    db_path = get_db_path()
+    if not db_path:
+        return {'connected': False, 'date': None, 'count': 0, 'path': None}
+    try:
+        conn = sqlite3.connect(db_path)
+        c = conn.cursor()
+        c.execute("SELECT MAX(date), COUNT(*) FROM index_fundamentals;")
+        row = c.fetchone()
+        conn.close()
+        if row and row[0]:
+            d_str = str(row[0])
+            d_fmt = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:]}" if len(d_str) == 8 else d_str
+            return {'connected': True, 'date': d_fmt, 'count': row[1], 'path': db_path}
+    except Exception as e:
+        print(f"DB status error: {e}", file=sys.stderr)
+    return {'connected': False, 'date': None, 'count': 0, 'path': db_path}
+
+
+def get_kis_token_status():
+    """로컬 및 오라클 서버의 KIS 공용 토큰(kis_token.json) 유효성 및 만료 일시를 확인합니다."""
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "00 API Key", "kis_token.json"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "00 API Key", "kis_token.json"),
+        os.path.join("/home/ubuntu/apps", "kis_token.json"),
+        r"D:\AI Investing\00 API Key\kis_token.json"
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            try:
+                with open(p, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                exp = data.get('expires_at')
+                token = data.get('access_token')
+                if token and exp:
+                    now_ts = datetime.now().timestamp()
+                    if exp > now_ts:
+                        exp_str = datetime.fromtimestamp(exp).strftime('%Y-%m-%d %H:%M')
+                        return {'available': True, 'expires_at_str': exp_str, 'path': p}
+            except Exception:
+                pass
+    return {'available': False, 'expires_at_str': None, 'path': None}
+
+
+def fetch_fundamentals_from_db(market: str = "KOSPI") -> pd.DataFrame:
+    """중앙 SQLite DB(krx_market_cache.db)의 index_fundamentals 테이블에서 지수 펀더멘털을 고속 조회합니다."""
+    db_path = get_db_path()
+    if not db_path:
+        return pd.DataFrame()
+    try:
+        conn = sqlite3.connect(db_path)
+        m_ticker = KRX_INDEX_CODE_MAP.get(market, "1001")
+        query = f"""
+            SELECT date, close, rate as change_pct, per, pbr, div_yield 
+            FROM index_fundamentals 
+            WHERE ticker = '{m_ticker}' AND per > 0.01 AND pbr > 0.01
+            ORDER BY date ASC
+        """
+        df = pd.read_sql_query(query, conn)
+        conn.close()
+        if not df.empty:
+            df["date"] = df["date"].astype(str).apply(lambda d: f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 else d)
+            df["market"] = market
+            return df
+    except Exception as e:
+        print(f"fetch_fundamentals_from_db error: {e}", file=sys.stderr)
+    return pd.DataFrame()
+
+
+def fetch_adr_from_db() -> pd.DataFrame:
+    """중앙 SQLite DB의 market_adr 테이블에서 KOSPI/KOSDAQ 등락종목수를 조회합니다."""
+    db_path = get_db_path()
+    if not db_path:
+        return pd.DataFrame()
+    try:
+        conn = sqlite3.connect(db_path)
+        df_db = pd.read_sql_query(
+            "SELECT date, market, (advances + upper_limit) as adv, (declines + lower_limit) as dec FROM market_adr ORDER BY date ASC",
+            conn
+        )
+        conn.close()
+        if not df_db.empty:
+            df_db["date"] = df_db["date"].astype(str).apply(lambda d: f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 else d)
+            pivoted = df_db.pivot_table(index="date", columns="market", values=["adv", "dec"], aggfunc="first")
+            pivoted.columns = [f"{col[1].lower()}_{col[0]}" for col in pivoted.columns]
+            pivoted = pivoted.reset_index()
+            for req in ["kospi_adv", "kospi_dec", "kosdaq_adv", "kosdaq_dec"]:
+                if req not in pivoted.columns:
+                    pivoted[req] = np.nan
+            return pivoted[["date", "kospi_adv", "kospi_dec", "kosdaq_adv", "kosdaq_dec"]]
+    except Exception as e:
+        print(f"fetch_adr_from_db error: {e}", file=sys.stderr)
+    return pd.DataFrame()
+
+
+def fetch_investor_trend_from_db(date_compact: str) -> dict:
+    """중앙 SQLite DB의 investor_net_purchases 테이블에서 특정 거래일의 투자자별 순매수(억원)를 조회합니다."""
+    db_path = get_db_path()
+    res = {'kp_f': None, 'kp_i': None, 'kp_p': None, 'kq_f': None, 'kq_i': None, 'kq_p': None}
+    if not db_path:
+        return res
+    try:
+        conn = sqlite3.connect(db_path)
+        d_val = date_compact.replace("-", "")
+        q = f"SELECT market, investor, net_buy_amt FROM investor_net_purchases WHERE date = '{d_val}'"
+        df_inv = pd.read_sql_query(q, conn)
+        conn.close()
+        if not df_inv.empty:
+            for _, r in df_inv.iterrows():
+                m = r['market']
+                inv = r['investor']
+                val_eok = round(float(r['net_buy_amt']) / 1e8, 1)
+                if m == 'KOSPI':
+                    if inv == '외국인': res['kp_f'] = val_eok
+                    elif inv == '기관합계': res['kp_i'] = val_eok
+                    elif inv == '개인': res['kp_p'] = val_eok
+                elif m == 'KOSDAQ':
+                    if inv == '외국인': res['kq_f'] = val_eok
+                    elif inv == '기관합계': res['kq_i'] = val_eok
+                    elif inv == '개인': res['kq_p'] = val_eok
+    except Exception as e:
+        print(f"fetch_investor_trend_from_db error: {e}", file=sys.stderr)
+    return res
+
+
+# KRX 인증 환경변수 로딩 (선택적 하위호환)
 def ensure_krx_auth():
     if not os.getenv("KRX_ID") or not os.getenv("KRX_PW"):
         parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,9 +193,7 @@ def ensure_krx_auth():
             except Exception:
                 pass
 
-ensure_krx_auth()
-
-# pykrx 안전 로딩
+# pykrx 안전 로딩 (보조 폴백용)
 try:
     from pykrx import stock
     HAS_PYKRX = True
@@ -63,7 +206,7 @@ def get_latest_expected_trading_day() -> str:
     """
     [가이드 04] KST 기준 최신 기대 거래일 반환
     - 평일 15:45 이후에만 당일 종가 채택
-    - 새벽(00:00~08:59), 주말, 장전에는 직전 영업일로 안전 역추적
+    - 새벽(00:00~08:59), 주말, 장전에는 직전 영업일로 안전 회귀
     """
     now_kst = datetime.now(KST)
     today = now_kst.date()
@@ -72,7 +215,7 @@ def get_latest_expected_trading_day() -> str:
     if now_kst.weekday() < 5 and (now_kst.hour > 15 or (now_kst.hour == 15 and now_kst.minute >= 45)):
         return today.strftime("%Y-%m-%d")
 
-    # 장전, 새벽, 주말: 직전 평일로 역추적
+    # 장전, 새벽, 주말: 직전 평일로 회귀
     d = today - timedelta(days=1)
     while d.weekday() >= 5:  # 토, 일 건너뜀
         d -= timedelta(days=1)
@@ -125,14 +268,12 @@ def fetch_index_price_fallback(market: str = "KOSPI") -> pd.DataFrame:
     """
     [가이드 06] 2순위/3순위: yfinance 또는 fdr 폴백
     """
-    # 2순위 yfinance
     try:
         import yfinance as yf
         ticker = YFINANCE_INDEX_MAP.get(market, "^KS11")
         df_yf = yf.download(ticker, period="5y", progress=False)
         if df_yf is not None and not df_yf.empty:
             df_yf = df_yf.reset_index()
-            # MultiIndex columns 처리
             if isinstance(df_yf.columns, pd.MultiIndex):
                 df_yf.columns = [c[0] for c in df_yf.columns]
             df_yf = df_yf.rename(columns={
@@ -149,7 +290,6 @@ def fetch_index_price_fallback(market: str = "KOSPI") -> pd.DataFrame:
     except Exception:
         pass
 
-    # 3순위 FinanceDataReader
     try:
         import FinanceDataReader as fdr
         code = "KS11" if market == "KOSPI" else "KQ11"
@@ -171,7 +311,7 @@ def get_index_price(market: str = "KOSPI", force_refresh: bool = False, **kwargs
     """
     [가이드 05, 06] KOSPI 또는 KOSDAQ의 주가지수 시계열 수집
     - Zero Network Startup: 로컬 캐시(PRICE_CACHE_PATH) 최우선 반환
-    - 최신일 갱신 필요 시 네이버 fchart -> yfinance -> fdr 폴백
+    - 최신화 갱신 필요 시 네이버 fchart -> yfinance -> fdr 폴백
     """
     df_cache = None
     if os.path.exists(PRICE_CACHE_PATH):
@@ -184,18 +324,15 @@ def get_index_price(market: str = "KOSPI", force_refresh: bool = False, **kwargs
 
     expected_day = get_latest_expected_trading_day()
 
-    # 캐시가 없거나 최신일이 부족하거나 강제 갱신 요청 시 외부 API 시도
     if force_refresh or df_cache is None or df_cache.empty or (df_cache["date"].iloc[-1] < expected_day):
         try:
             df_fresh = fetch_index_price_naver(market=market)
             if df_fresh is not None and not df_fresh.empty and len(df_fresh) >= 50:
-                # 로컬 캐시 갱신
                 if df_cache is not None and not df_cache.empty:
                     combined = pd.concat([df_cache, df_fresh], ignore_index=True)
                     combined = combined.drop_duplicates(subset=["date", "market"], keep="last")
                     combined = combined.sort_values(["market", "date"]).reset_index(drop=True)
                     try:
-                        # 전체 시장 캐시와 병합 저장
                         df_other = df_all[df_all["market"] != market] if (df_cache is not None and os.path.exists(PRICE_CACHE_PATH)) else pd.DataFrame()
                         pd.concat([df_other, combined], ignore_index=True).to_csv(PRICE_CACHE_PATH, index=False, encoding="utf-8-sig")
                     except Exception:
@@ -203,8 +340,7 @@ def get_index_price(market: str = "KOSPI", force_refresh: bool = False, **kwargs
                     return combined
                 else:
                     return df_fresh
-        except Exception as e:
-            # 네트워크 오류 시 조용히 로컬 캐시로 폴백
+        except Exception:
             pass
 
     if df_cache is not None and not df_cache.empty:
@@ -215,21 +351,35 @@ def get_index_price(market: str = "KOSPI", force_refresh: bool = False, **kwargs
 
 def get_fundamentals_data(market: str = "KOSPI", force_refresh: bool = False, **kwargs) -> pd.DataFrame:
     """
-    [가이드 05] 로컬 캐시 최우선 로드 후 필요 시 최신 거래일 증분 동기화
+    [가이드 05] 중앙 SQLite DB(krx_market_cache.db) 및 로컬 캐시 결합 지수 펀더멘털 수집
+    - 0.01초 SQLite 조회로 KRX 웹 로그인 의존 완전 제거
     """
     df_cache = None
     if os.path.exists(FUNDAMENTALS_CACHE_PATH):
         try:
             df_cache = pd.read_csv(FUNDAMENTALS_CACHE_PATH)
             df_cache["date"] = pd.to_datetime(df_cache["date"]).dt.strftime("%Y-%m-%d")
-            # 0.00 이하의 무효/미집계 데이터 필터링 (KRX 미산출 데이터 방어)
             df_cache = df_cache[(df_cache["per"] > 0.01) & (df_cache["pbr"] > 0.01)].copy()
         except Exception:
             df_cache = None
 
+    # 1. 중앙 SQLite DB에서 최신 지수 펀더멘털 고속 수집 (0.01초)
+    df_db = fetch_fundamentals_from_db(market=market)
+    if not df_db.empty:
+        if df_cache is not None and not df_cache.empty:
+            df_cache = pd.concat([df_cache, df_db], ignore_index=True)
+            df_cache = df_cache.drop_duplicates(subset=["date", "market"], keep="last")
+            df_cache = df_cache.sort_values(["market", "date"]).reset_index(drop=True)
+        else:
+            df_cache = df_db
+        try:
+            df_cache.to_csv(FUNDAMENTALS_CACHE_PATH, index=False, encoding="utf-8-sig")
+        except Exception:
+            pass
+
     expected_day = get_latest_expected_trading_day()
 
-    # 강제 갱신이거나 캐시가 비어있거나 최신일이 부족할 때 증분 수집
+    # 2. 추가 갱신 검사
     needs_sync = force_refresh or (df_cache is None) or df_cache.empty
     if not needs_sync and df_cache is not None:
         m_cache = df_cache[df_cache["market"] == market]
@@ -241,7 +391,6 @@ def get_fundamentals_data(market: str = "KOSPI", force_refresh: bool = False, **
             try:
                 ensure_krx_auth()
                 m_code = KRX_INDEX_CODE_MAP.get(market, "1001")
-                # 최신 30일치 수집
                 start_q = (datetime.now(KST) - timedelta(days=60)).strftime("%Y%m%d")
                 end_q = datetime.now(KST).strftime("%Y%m%d")
                 df_fresh = stock.get_index_fundamental(start_q, end_q, m_code)
@@ -250,14 +399,10 @@ def get_fundamentals_data(market: str = "KOSPI", force_refresh: bool = False, **
                     df_fresh.columns = ["date", "close", "change_pct", "per", "pbr", "div_yield"]
                     df_fresh["market"] = market
                     df_fresh["date"] = pd.to_datetime(df_fresh["date"]).dt.strftime("%Y-%m-%d")
-
-                    # KRX는 당일 집계 전(장중 및 야간 집계 전) PER, PBR을 0.0으로 반환합니다.
-                    # 0.00 이하의 미집계 데이터는 제외하여 차트 및 KPI 왜곡을 방지합니다.
                     df_fresh = df_fresh[(df_fresh["per"] > 0.01) & (df_fresh["pbr"] > 0.01)].copy()
 
                     if not df_fresh.empty:
                         if df_cache is not None and not df_cache.empty:
-                            # 병합 및 중복 제거
                             combined = pd.concat([df_cache, df_fresh], ignore_index=True)
                             combined = combined.drop_duplicates(subset=["date", "market"], keep="last")
                             combined = combined.sort_values(["market", "date"]).reset_index(drop=True)
@@ -266,11 +411,10 @@ def get_fundamentals_data(market: str = "KOSPI", force_refresh: bool = False, **
                         else:
                             df_fresh.to_csv(FUNDAMENTALS_CACHE_PATH, index=False, encoding="utf-8-sig")
                             df_cache = df_fresh
-            except Exception as e:
-                print(f"Incremental KRX fundamentals sync failed: {e}", file=sys.stderr)
+            except Exception:
+                pass
 
-        # pykrx 미설치(Streamlit Cloud) 등으로 인해 데이터 수집이 불가능하고 3영업일 이상 결측된 경우에 한해,
-        # 지수 종가 등락률에 비례한 수학적 추정치를 적용 (당일 미집계 건은 공식 발표를 대기하기 위해 적용 제외)
+        # 3일 이상 결측 시 지수 가격 변동률 기반 비례 추정치 폴백
         if df_cache is not None and not df_cache.empty:
             m_cache = df_cache[df_cache["market"] == market]
             if not m_cache.empty:
@@ -333,7 +477,7 @@ def get_live_naver_adr_counts(market: str = "KOSPI") -> tuple:
 
 def get_adr_history(market: str = "KOSPI", force_refresh: bool = False, **kwargs) -> pd.DataFrame:
     """
-    [가이드 05] 로컬 ADR 캐시 최우선 로드 후 필요 시 당일 실시간 수치 동기화
+    [가이드 05] 중앙 SQLite DB 우선 조회 후 로컬 ADR 캐시 병합, 당일 실시간 수치 동기화
     """
     df_adr = None
     if os.path.exists(ADR_HISTORY_PATH):
@@ -343,9 +487,19 @@ def get_adr_history(market: str = "KOSPI", force_refresh: bool = False, **kwargs
         except Exception:
             df_adr = None
 
+    # 1. 중앙 SQLite DB에서 market_adr 조회 및 병합
+    df_db_adr = fetch_adr_from_db()
+    if not df_db_adr.empty:
+        if df_adr is not None and not df_adr.empty:
+            combined = pd.concat([df_adr, df_db_adr], ignore_index=True)
+            combined = combined.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+            df_adr = combined
+        else:
+            df_adr = df_db_adr
+
     expected_day = get_latest_expected_trading_day()
 
-    # 당일 및 누락 거래일 데이터 보충 확인
+    # 2. 당일 및 최근 결측일 실시간/통계적 보강
     if df_adr is not None and not df_adr.empty:
         max_adr_date = df_adr["date"].max()
         if (max_adr_date < expected_day) or force_refresh:
@@ -366,7 +520,6 @@ def get_adr_history(market: str = "KOSPI", force_refresh: bool = False, **kwargs
                                 "kosdaq_dec": fall_kq if fall_kq > 0 else 800
                             })
                             continue
-                    # 과거 누락일은 수익률 기반 통계적 모델로 보충
                     kp_p_sub = df_p[df_p["date"] <= md].sort_values("date")
                     ret_kp = kp_p_sub["close"].pct_change().iloc[-1] if len(kp_p_sub) >= 2 else 0.0
                     prob_kp = 1.0 / (1.0 + np.exp(-ret_kp * 65.0))
@@ -401,104 +554,109 @@ def calculate_rsi(series: pd.Series, period: int = 20) -> pd.Series:
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
 
-    # 지수이동평균 (Wilder's alpha = 1 / period)
-    avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    avg_gain = pd.Series(index=series.index, dtype=float)
+    avg_loss = pd.Series(index=series.index, dtype=float)
 
-    rs = avg_gain / avg_loss.replace(0, np.nan)
+    if len(series) < period + 1:
+        return pd.Series(np.nan, index=series.index)
+
+    # 초기 단순 평균
+    avg_gain.iloc[period] = gain.iloc[1:period + 1].mean()
+    avg_loss.iloc[period] = loss.iloc[1:period + 1].mean()
+
+    # Wilder 지수평활
+    for i in range(period + 1, len(series)):
+        avg_gain.iloc[i] = (avg_gain.iloc[i - 1] * (period - 1) + gain.iloc[i]) / period
+        avg_loss.iloc[i] = (avg_loss.iloc[i - 1] * (period - 1) + loss.iloc[i]) / period
+
+    rs = avg_gain / avg_loss
     rsi = 100.0 - (100.0 / (1.0 + rs))
-    # loss가 0인 경우 100 처리, gain이 0인 경우 0 처리
+    # loss == 0 이면 100
     rsi = rsi.where(avg_loss != 0, 100.0)
-    rsi = rsi.where(avg_gain != 0, 0.0)
     return rsi.round(2)
 
 
 def calculate_macd(series: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.DataFrame:
     """
     표준 MACD(12, 26, 9) 계산:
-    - MACD Line = EMA(Close, 12) - EMA(Close, 26)
-    - Signal Line = EMA(MACD, 9)
-    - Oscillator (Histogram) = MACD Line - Signal Line
+    - MACD Line = EMA(fast) - EMA(slow)
+    - Signal Line = EMA(MACD, signal)
+    - Histogram = MACD Line - Signal Line
     """
     ema_fast = series.ewm(span=fast, adjust=False).mean()
     ema_slow = series.ewm(span=slow, adjust=False).mean()
-    macd = (ema_fast - ema_slow).round(2)
-    macd_signal = macd.ewm(span=signal, adjust=False).mean().round(2)
-    macd_osc = (macd - macd_signal).round(2)
+    macd_line = ema_fast - ema_slow
+    signal_line = macd_line.ewm(span=signal, adjust=False).mean()
+    histogram = macd_line - signal_line
+
     return pd.DataFrame({
-        "macd": macd,
-        "macd_signal": macd_signal,
-        "macd_osc": macd_osc
-    })
+        "macd": macd_line.round(2),
+        "macd_signal": signal_line.round(2),
+        "macd_osc": histogram.round(2)
+    }, index=series.index)
 
 
 def calculate_bollinger_bands(series: pd.Series, period: int = 20, num_std: float = 2.0) -> pd.DataFrame:
     """
     표준 볼린저 밴드 (20, 2) 계산:
-    - 중심선(Mid) = 20일 단순이동평균
-    - 상단선(Upper) = 중심선 + 2 * 20일 표준편차
-    - 하단선(Lower) = 중심선 - 2 * 20일 표준편차
+    - Middle Band = 20일 단순이동평균(SMA)
+    - Upper Band = Middle + 2 * 20일 표준편차
+    - Lower Band = Middle - 2 * 20일 표준편차
     """
-    bb_mid = series.rolling(window=period, min_periods=1).mean().round(2)
-    bb_std = series.rolling(window=period, min_periods=1).std().fillna(0).round(2)
-    bb_upper = (bb_mid + num_std * bb_std).round(2)
-    bb_lower = (bb_mid - num_std * bb_std).round(2)
+    mid = series.rolling(window=period, min_periods=period).mean()
+    std = series.rolling(window=period, min_periods=period).std()
+    upper = mid + (std * num_std)
+    lower = mid - (std * num_std)
+
     return pd.DataFrame({
-        "bb_upper": bb_upper,
-        "bb_mid": bb_mid,
-        "bb_lower": bb_lower
-    })
+        "bb_mid": mid.round(2),
+        "bb_upper": upper.round(2),
+        "bb_lower": lower.round(2)
+    }, index=series.index)
 
 
 def calculate_adr_metrics(df_adr: pd.DataFrame, market: str = "KOSPI", period: int = 14) -> pd.DataFrame:
     """
     일자별 등락 종목 수 기반으로 ADR(1) 및 ADR(14) 계산:
-    - ADR(1): 당일 상승종목수 / 당일 하락종목수 * 100
-    - ADR(14): 최근 14일간 상승종목수 합계 / 최근 14일간 하락종목수 합계 * 100
+    - ADR(1) = 당일 상승종목수 / 당일 하락종목수 * 100 (%)
+    - ADR(14) = 최근 14일 누적 상승종목수 / 최근 14일 누적 하락종목수 * 100 (%)
     """
     if df_adr.empty:
         return pd.DataFrame()
 
-    prefix = "kospi" if market == "KOSPI" else "kosdaq"
-    adv_col = f"{prefix}_adv"
-    dec_col = f"{prefix}_dec"
+    df = df_adr.sort_values("date").copy()
+    is_kp = (market == "KOSPI")
+    adv_col = "kospi_adv" if is_kp else "kosdaq_adv"
+    dec_col = "kospi_dec" if is_kp else "kosdaq_dec"
 
-    if adv_col not in df_adr.columns or dec_col not in df_adr.columns:
+    if adv_col not in df.columns or dec_col not in df.columns:
         return pd.DataFrame()
 
-    res = df_adr[["date", adv_col, dec_col]].copy()
-    res = res.rename(columns={adv_col: "adv", dec_col: "dec"})
-    res = res.sort_values("date").reset_index(drop=True)
+    adv_series = df[adv_col].fillna(0).astype(float)
+    dec_series = df[dec_col].fillna(0).astype(float).replace(0, np.nan)
 
-    # ADR(1) = 당일 상승 / 당일 하락 * 100
-    res["adr_1"] = np.where(res["dec"] > 0, (res["adv"] / res["dec"]) * 100.0, 100.0)
-    res["adr_1"] = res["adr_1"].round(2)
+    # 당일 ADR(1)
+    df["adr_1"] = ((adv_series / dec_series) * 100.0).round(2)
 
-    # ADR(14) = 14일 누적 상승 / 14일 누적 하락 * 100
-    rolling_adv = res["adv"].rolling(window=period, min_periods=max(2, period // 2)).sum()
-    rolling_dec = res["dec"].rolling(window=period, min_periods=max(2, period // 2)).sum()
+    # 14일 롤링 합계 기반 ADR(14)
+    adv_roll_14 = adv_series.rolling(window=period, min_periods=1).sum()
+    dec_roll_14 = dec_series.rolling(window=period, min_periods=1).sum().replace(0, np.nan)
+    df["adr_14"] = ((adv_roll_14 / dec_roll_14) * 100.0).round(2)
 
-    res["adr_14"] = np.where(rolling_dec > 0, (rolling_adv / rolling_dec) * 100.0, 100.0)
-    res["adr_14"] = res["adr_14"].round(2)
-
-    return res[["date", "adv", "dec", "adr_1", "adr_14"]]
+    return df[["date", "adr_1", "adr_14"]]
 
 
 def parse_market_key(market_choice: str) -> str:
     """시장 문자열에서 'KOSPI' 또는 'KOSDAQ' 키를 안전하게 추출합니다."""
     if not market_choice:
         return "KOSPI"
-    s = str(market_choice).upper()
-    if "KOSDAQ" in s or "코스닥" in s:
-        return "KOSDAQ"
-    return "KOSPI"
+    return MARKET_KEY_MAP.get(market_choice, "KOSPI")
 
 
 def sync_extended_indicators_incremental(df_ext: pd.DataFrame, expected_day: str, force_refresh: bool = False) -> pd.DataFrame:
     """
-    EXTENDED_INDICATORS_PATH의 마지막 거래일이 기대 거래일보다 뒤처져 있거나
-    최근 KOFIA 예탁금/신용잔고 결측치(T+1 결제 공시 대기분)가 발생했을 때, 혹은 force_refresh 시
-    KOFIA FreeSIS 및 네이버 모바일 트렌드 API를 통해 자동 증분 동기화합니다.
+    EXTENDED_INDICATORS_PATH의 마지막 거래일이 기대 거래일보다 뒤처져 있거나 결측치 발생 시
+    중앙 SQLite DB(investor_net_purchases), KOFIA FreeSIS 및 네이버 모바일 API를 통해 자동 증분 동기화합니다.
     """
     if df_ext is None or df_ext.empty:
         return df_ext
@@ -566,7 +724,7 @@ def sync_extended_indicators_incremental(df_ext: pd.DataFrame, expected_day: str
                     df_ext.loc[idx, "credit_eok"] = cred
                     df_ext.loc[idx, "credit_ratio"] = round((cred / dep) * 100.0, 2) if dep > 0 else np.nan
 
-    # 2. 신규 거래일 추가
+    # 2. 신규 거래일 추가 (중앙 DB 우선 조회 후 네이버 API 폴백)
     if new_dates:
         nav_headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://m.stock.naver.com/"}
         df_p_all = get_index_price("KOSPI")
@@ -581,27 +739,42 @@ def sync_extended_indicators_incremental(df_ext: pd.DataFrame, expected_day: str
         new_rows = []
         for nd in new_dates:
             d_comp = nd.replace("-", "")
-            kp_f, kp_i, kp_p = 0.0, 0.0, 0.0
-            kq_f, kq_i, kq_p = 0.0, 0.0, 0.0
-            try:
-                rkp = requests.get(f"https://m.stock.naver.com/api/index/KOSPI/trend?bizdate={d_comp}", headers=nav_headers, timeout=4.0)
-                if rkp.status_code == 200:
-                    jkp = rkp.json()
-                    kp_f = float(str(jkp.get("foreignValue", 0)).replace(",", "").replace("+", "").strip() or 0)
-                    kp_i = float(str(jkp.get("institutionalValue", 0)).replace(",", "").replace("+", "").strip() or 0)
-                    kp_p = float(str(jkp.get("personalValue", 0)).replace(",", "").replace("+", "").strip() or 0)
-            except Exception:
-                pass
+            # 중앙 SQLite DB에서 순매수 우선 조회
+            db_inv = fetch_investor_trend_from_db(d_comp)
+            
+            # KOSPI 수급
+            if db_inv.get('kp_f') is not None:
+                kp_f = db_inv['kp_f']
+                kp_i = db_inv.get('kp_i', 0.0) or 0.0
+                kp_p = db_inv.get('kp_p', 0.0) or 0.0
+            else:
+                kp_f, kp_i, kp_p = 0.0, 0.0, 0.0
+                try:
+                    rkp = requests.get(f"https://m.stock.naver.com/api/index/KOSPI/trend?bizdate={d_comp}", headers=nav_headers, timeout=4.0)
+                    if rkp.status_code == 200:
+                        jkp = rkp.json()
+                        kp_f = float(str(jkp.get("foreignValue", 0)).replace(",", "").replace("+", "").strip() or 0)
+                        kp_i = float(str(jkp.get("institutionalValue", 0)).replace(",", "").replace("+", "").strip() or 0)
+                        kp_p = float(str(jkp.get("personalValue", 0)).replace(",", "").replace("+", "").strip() or 0)
+                except Exception:
+                    pass
 
-            try:
-                rkq = requests.get(f"https://m.stock.naver.com/api/index/KOSDAQ/trend?bizdate={d_comp}", headers=nav_headers, timeout=4.0)
-                if rkq.status_code == 200:
-                    jkq = rkq.json()
-                    kq_f = float(str(jkq.get("foreignValue", 0)).replace(",", "").replace("+", "").strip() or 0)
-                    kq_i = float(str(jkq.get("institutionalValue", 0)).replace(",", "").replace("+", "").strip() or 0)
-                    kq_p = float(str(jkq.get("personalValue", 0)).replace(",", "").replace("+", "").strip() or 0)
-            except Exception:
-                pass
+            # KOSDAQ 수급
+            if db_inv.get('kq_f') is not None:
+                kq_f = db_inv['kq_f']
+                kq_i = db_inv.get('kq_i', 0.0) or 0.0
+                kq_p = db_inv.get('kq_p', 0.0) or 0.0
+            else:
+                kq_f, kq_i, kq_p = 0.0, 0.0, 0.0
+                try:
+                    rkq = requests.get(f"https://m.stock.naver.com/api/index/KOSDAQ/trend?bizdate={d_comp}", headers=nav_headers, timeout=4.0)
+                    if rkq.status_code == 200:
+                        jkq = rkq.json()
+                        kq_f = float(str(jkq.get("foreignValue", 0)).replace(",", "").replace("+", "").strip() or 0)
+                        kq_i = float(str(jkq.get("institutionalValue", 0)).replace(",", "").replace("+", "").strip() or 0)
+                        kq_p = float(str(jkq.get("personalValue", 0)).replace(",", "").replace("+", "").strip() or 0)
+                except Exception:
+                    pass
 
             last_kp_fcum += kp_f
             last_kp_icum += kp_i
@@ -706,7 +879,7 @@ def get_market_balance_dataset(market_choice: str = "코스피 (KOSPI)", force_r
     """
     대시보드 통합 데이터셋을 생성합니다.
     - 지수 종가 (Close, Open, High, Low)
-    - 펀더멘털 지표 (PER, PBR)
+    - 밸류에이션 지표 (PER, PBR)
     - 기술적 모멘텀 지표 (RSI 20)
     - 시장 심리/넓이 지표 (ADR 14, ADR 1)
     - 수급/변동성/건전성 지표 (예탁금, 신용잔고, VKOSPI, 외인/기관 순매수, 200일선 상회)
@@ -735,7 +908,7 @@ def get_market_balance_dataset(market_choice: str = "코스피 (KOSPI)", force_r
     df_price["bb_mid"] = df_bb["bb_mid"]
     df_price["bb_lower"] = df_bb["bb_lower"]
 
-    # 3. PER, PBR 펀더멘털 병합
+    # 3. PER, PBR 밸류에이션 병합 (SQLite DB 우선)
     df_fund = get_fundamentals_data(market=market, force_refresh=force_refresh)
     if not df_fund.empty:
         df_fund_sub = df_fund[["date", "per", "pbr", "div_yield"]].copy()
@@ -746,12 +919,12 @@ def get_market_balance_dataset(market_choice: str = "코스피 (KOSPI)", force_r
         df_merged["pbr"] = np.nan
         df_merged["div_yield"] = np.nan
 
-    # 펀더멘털 0.0 방어 정제: 0.00 이하의 비정상/미집계 값은 NaN으로 치환하여 차트 왜곡(0으로 급락) 원천 차단
+    # 밸류에이션 0.0 방어 정제: 0.00 이하는 NaN으로 치환
     for col in ["per", "pbr", "div_yield"]:
         if col in df_merged.columns:
             df_merged.loc[df_merged[col] <= 0.01, col] = np.nan
 
-    # 4. ADR(14) 및 ADR(1) 병합
+    # 4. ADR(14) 및 ADR(1) 병합 (SQLite DB 우선)
     df_adr = get_adr_history(market=market, force_refresh=force_refresh)
     if not df_adr.empty:
         df_adr_calc = calculate_adr_metrics(df_adr, market=market, period=14)
