@@ -655,7 +655,7 @@ def parse_market_key(market_choice: str) -> str:
 
 def fetch_kofia_funds_from_db():
     """중앙 SQLite DB(krx_market_cache.db)의 kofia_market_funds 테이블에서 예탁금·신용잔고 고속 조회."""
-    db_path = get_krx_cache_db_path()
+    db_path = get_db_path()
     if not db_path:
         return {}, {}
     dep_map, cred_map = {}, {}
