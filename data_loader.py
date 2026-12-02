@@ -653,17 +653,79 @@ def parse_market_key(market_choice: str) -> str:
     return MARKET_KEY_MAP.get(market_choice, "KOSPI")
 
 
+def fetch_kofia_funds_from_db():
+    """중앙 SQLite DB(krx_market_cache.db)의 kofia_market_funds 테이블에서 예탁금·신용잔고 고속 조회."""
+    db_path = get_krx_cache_db_path()
+    if not db_path:
+        return {}, {}
+    dep_map, cred_map = {}, {}
+    try:
+        conn = sqlite3.connect(db_path, timeout=5.0)
+        cur = conn.execute(
+            "SELECT date, deposit_eok, credit_eok FROM kofia_market_funds ORDER BY date ASC"
+        )
+        for d, dep, cred in cur.fetchall():
+            if dep is not None:
+                dep_map[str(d)] = round(float(dep), 2)
+            if cred is not None:
+                cred_map[str(d)] = round(float(cred), 2)
+        conn.close()
+    except Exception as e:
+        print(f"[03 KOFIA DB] Read warning: {e}", file=sys.stderr)
+    return dep_map, cred_map
+
+
+def _fetch_naver_trend_deposit_03(page_size: int = 30):
+    """오라클 서버에서도 차단 없는 네이버 증권 trendDeposit API 보완 조회."""
+    dep_map, cred_map = {}, {}
+    try:
+        url = f"https://stock.naver.com/api/domestic/market/trendDeposit?page=1&pageSize={page_size}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://stock.naver.com/market/stock/kr/deposit",
+        }
+        r = requests.get(url, headers=headers, timeout=6.0)
+        if r.status_code == 200:
+            for it in r.json().get("content", []):
+                t1 = str(it.get("bizdate", "")).strip()
+                if len(t1) == 8:
+                    d_fmt = f"{t1[:4]}-{t1[4:6]}-{t1[6:8]}"
+                    dep_map[d_fmt] = round(float(str(it.get("customerDeposit", 0)).replace(",", "")), 2)
+                    cred_map[d_fmt] = round(float(str(it.get("creditLoan", 0)).replace(",", "")), 2)
+    except Exception as e:
+        print(f"[03 Naver Deposit] Fallback warning: {e}", file=sys.stderr)
+    return dep_map, cred_map
+
+
 def sync_extended_indicators_incremental(df_ext: pd.DataFrame, expected_day: str, force_refresh: bool = False) -> pd.DataFrame:
     """
     EXTENDED_INDICATORS_PATH의 마지막 거래일이 기대 거래일보다 뒤처져 있거나 결측치 발생 시
-    중앙 SQLite DB(investor_net_purchases), KOFIA FreeSIS 및 네이버 모바일 API를 통해 자동 증분 동기화합니다.
+    중앙 SQLite DB(kofia_market_funds, investor_net_purchases) 및 네이버 API를 통해 자동 증분 동기화합니다.
+    - 오라클 서버에서 방화벽 차단되는 freesis.kofia.or.kr 직접 호출을 원천 제거(8초 타임아웃 해소).
     """
     if df_ext is None or df_ext.empty:
         return df_ext
 
-    need_kofia = force_refresh
-    if "deposit_eok" in df_ext.columns and df_ext["deposit_eok"].tail(5).isna().any():
-        need_kofia = True
+    # 1. 중앙 SQLite DB에서 금투협(KOFIA/NAVER) 증시자금 이력 최우선 로드 (0.01초, 01 앱과 100% 동일 데이터)
+    dep_map, cred_map = fetch_kofia_funds_from_db()
+
+    need_kofia_sync = force_refresh
+    if "deposit_eok" in df_ext.columns and df_ext["deposit_eok"].tail(15).isna().any():
+        need_kofia_sync = True
+    if dep_map:
+        max_db_kofia = max(dep_map.keys())
+        valid_ext = df_ext.dropna(subset=["deposit_eok"])
+        max_ext_kofia = valid_ext["date"].max() if not valid_ext.empty else ""
+        if max_db_kofia > max_ext_kofia:
+            need_kofia_sync = True
+        else:
+            # 중앙 DB에서 NAVER -> KOFIA 공식값 보정이 일어났는지 값 변화 감지
+            row_chk = df_ext[df_ext["date"] == max_db_kofia]
+            if not row_chk.empty:
+                cur_cred = row_chk["credit_eok"].iloc[0]
+                db_cred = cred_map.get(max_db_kofia)
+                if db_cred is not None and (pd.isna(cur_cred) or abs(float(cur_cred) - float(db_cred)) > 0.05):
+                    need_kofia_sync = True
 
     max_d = df_ext["date"].max()
     new_dates = []
@@ -672,57 +734,62 @@ def sync_extended_indicators_incremental(df_ext: pd.DataFrame, expected_day: str
         if not df_p.empty:
             new_dates = df_p[df_p["date"] > max_d]["date"].tolist()
             if new_dates:
-                need_kofia = True
+                need_kofia_sync = True
 
-    if not need_kofia and not new_dates:
+    if not need_kofia_sync and not new_dates:
         return df_ext
 
-    # 1. KOFIA FreeSIS 최근 데이터 조회 (예탁금 & 신용잔고)
-    dep_map = {}
-    cred_map = {}
-    try:
-        kofia_url = "https://freesis.kofia.or.kr/meta/getMetaDataList.do"
-        kofia_headers = {
-            "Content-Type": "application/json; charset=UTF-8",
-            "Referer": "https://freesis.kofia.or.kr/stat/FreeSIS.do",
-            "User-Agent": "Mozilla/5.0",
-            "X-Requested-With": "XMLHttpRequest"
-        }
-        start_kofia = (datetime.now(KST) - timedelta(days=35)).strftime("%Y%m%d")
-        end_kofia = (datetime.now(KST) + timedelta(days=1)).strftime("%Y%m%d")
+    # 중앙 DB가 비어 있거나 강제 새로고침 시에만 보조 네트워크 조회 (서버: 네이버 0.2초 / 로컬: KOFIA 직접)
+    is_oracle_server = os.path.exists("/home/ubuntu/apps")
+    if force_refresh or not dep_map:
+        if is_oracle_server:
+            nav_dep, nav_cred = _fetch_naver_trend_deposit_03(page_size=30)
+            # 중앙 DB(KOFIA 공식)에 없는 날짜만 네이버로 보완
+            for d, v in nav_dep.items():
+                if d not in dep_map:
+                    dep_map[d] = v
+            for d, v in nav_cred.items():
+                if d not in cred_map:
+                    cred_map[d] = v
+        else:
+            try:
+                kofia_url = "https://freesis.kofia.or.kr/meta/getMetaDataList.do"
+                kofia_headers = {
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "Referer": "https://freesis.kofia.or.kr/stat/FreeSIS.do",
+                    "User-Agent": "Mozilla/5.0",
+                    "X-Requested-With": "XMLHttpRequest"
+                }
+                start_kofia = (datetime.now(KST) - timedelta(days=35)).strftime("%Y%m%d")
+                end_kofia = (datetime.now(KST) + timedelta(days=1)).strftime("%Y%m%d")
+                rd = requests.post(kofia_url, headers=kofia_headers, json={
+                    "dmSearch": {"tmpV40": "1000000", "tmpV41": "1", "tmpV1": "D", "tmpV45": start_kofia, "tmpV46": end_kofia, "OBJ_NM": "STATSCU0100000060BO"}
+                }, timeout=8.0)
+                if rd.status_code == 200:
+                    for it in rd.json().get("ds1", []):
+                        t1 = str(it.get("TMPV1", ""))
+                        if len(t1) == 8:
+                            dep_map[f"{t1[:4]}-{t1[4:6]}-{t1[6:8]}"] = round(float(it.get("TMPV2", 0)) * 0.01, 2)
+                rc = requests.post(kofia_url, headers=kofia_headers, json={
+                    "dmSearch": {"tmpV40": "1000000", "tmpV41": "1", "tmpV1": "D", "tmpV45": start_kofia, "tmpV46": end_kofia, "OBJ_NM": "STATSCU0100000070BO"}
+                }, timeout=8.0)
+                if rc.status_code == 200:
+                    for it in rc.json().get("ds1", []):
+                        t1 = str(it.get("TMPV1", ""))
+                        if len(t1) == 8:
+                            cred_map[f"{t1[:4]}-{t1[4:6]}-{t1[6:8]}"] = round(float(it.get("TMPV2", 0)) * 0.01, 2)
+            except Exception as e:
+                print(f"Incremental KOFIA fetch failed: {e}", file=sys.stderr)
 
-        # 예탁금
-        rd = requests.post(kofia_url, headers=kofia_headers, json={
-            "dmSearch": {"tmpV40": "1000000", "tmpV41": "1", "tmpV1": "D", "tmpV45": start_kofia, "tmpV46": end_kofia, "OBJ_NM": "STATSCU0100000060BO"}
-        }, timeout=8.0)
-        if rd.status_code == 200:
-            for it in rd.json().get("ds1", []):
-                t1 = str(it.get("TMPV1", ""))
-                if len(t1) == 8:
-                    dep_map[f"{t1[:4]}-{t1[4:6]}-{t1[6:8]}"] = round(float(it.get("TMPV2", 0)) * 0.01, 2)
-
-        # 신용잔고
-        rc = requests.post(kofia_url, headers=kofia_headers, json={
-            "dmSearch": {"tmpV40": "1000000", "tmpV41": "1", "tmpV1": "D", "tmpV45": start_kofia, "tmpV46": end_kofia, "OBJ_NM": "STATSCU0100000070BO"}
-        }, timeout=8.0)
-        if rc.status_code == 200:
-            for it in rc.json().get("ds1", []):
-                t1 = str(it.get("TMPV1", ""))
-                if len(t1) == 8:
-                    cred_map[f"{t1[:4]}-{t1[4:6]}-{t1[6:8]}"] = round(float(it.get("TMPV2", 0)) * 0.01, 2)
-    except Exception as e:
-        print(f"Incremental KOFIA fetch failed: {e}", file=sys.stderr)
-
-    # 기존 행의 결측 예탁금/신용 업데이트
+    # 기존 행의 결측치 및 보정값(NAVER -> KOFIA 공식 보정 포함) 일괄 업데이트
     for d, dep in dep_map.items():
         if d in df_ext["date"].values:
             idx = df_ext[df_ext["date"] == d].index
-            if pd.isna(df_ext.loc[idx, "deposit_eok"].values[0]):
-                df_ext.loc[idx, "deposit_eok"] = dep
-                cred = cred_map.get(d, np.nan)
-                if pd.notna(cred):
-                    df_ext.loc[idx, "credit_eok"] = cred
-                    df_ext.loc[idx, "credit_ratio"] = round((cred / dep) * 100.0, 2) if dep > 0 else np.nan
+            df_ext.loc[idx, "deposit_eok"] = dep
+            cred = cred_map.get(d, np.nan)
+            if pd.notna(cred):
+                df_ext.loc[idx, "credit_eok"] = cred
+                df_ext.loc[idx, "credit_ratio"] = round((cred / dep) * 100.0, 2) if dep > 0 else np.nan
 
     # 2. 신규 거래일 추가 (중앙 DB 우선 조회 후 네이버 API 폴백)
     if new_dates:
